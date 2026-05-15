@@ -1,0 +1,13 @@
+requests
+pandas
+numpy
+scikit-learn
+sentence-transformers
+qdrant-client
+fastapi
+uvicorn
+streamlit
+cachetools
+joblib
+tqdm
+scikit-surprise
