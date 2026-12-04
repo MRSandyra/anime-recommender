@@ -1,146 +1,315 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import List
+"""FastAPI application for the reproducible Anime Recommender demo."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
-import pickle
-from sentence_transformers import SentenceTransformer
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from qdrant_client import QdrantClient
 
-app = FastAPI(title="Anime Recommender API")
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_ARTIFACT_DIR = ROOT_DIR / "artifacts"
+COLLECTION_NAME = "anime"
 
-# ── Load all resources once at startup ─────────────────────────────────────────
-model_sbert = SentenceTransformer("all-MiniLM-L6-v2")
-client = QdrantClient(path="qdrant_db")
-anime_df = pd.read_pickle("data/anime_enriched.pkl")
-embeddings = np.load("models/embeddings.npy")           # shape: (n_items, 384)
 
-with open("models/item_knn.pkl", "rb") as f:
-    item_knn = pickle.load(f)
-with open("models/anime_ids.pkl", "rb") as f:
-    anime_id_list = pickle.load(f)                      # same order as embeddings
+class ArtifactValidationError(RuntimeError):
+    """Raised when generated runtime assets are not usable."""
 
-# anime_id → row index in embeddings / anime_id_list
-anime_id_to_idx: dict[int, int] = {aid: i for i, aid in enumerate(anime_id_list)}
 
-# Optional SVD
-try:
-    with open("models/svd_model.pkl", "rb") as f:
-        svd = pickle.load(f)
-    use_svd = True
-except Exception:
-    use_svd = False
-    svd = None
-
-# ── Request schema ──────────────────────────────────────────────────────────────
 class RecommendRequest(BaseModel):
-    liked_anime: List[str]   # anime titles
-    user_id: int = 0         # optional; 0 means anonymous
+    model_config = ConfigDict(extra="forbid")
 
-# ── Helpers ─────────────────────────────────────────────────────────────────────
-def get_index_by_title(title: str) -> int | None:
-    matches = anime_df[anime_df["title"].str.lower() == title.lower()]
-    return int(matches.index[0]) if not matches.empty else None
+    liked_anime: list[str] = Field(min_length=1, max_length=3)
+
+    @field_validator("liked_anime")
+    @classmethod
+    def normalise_and_validate_titles(cls, titles: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for title in titles:
+            normalized = title.strip()
+            if not normalized:
+                raise ValueError("liked_anime cannot contain blank titles")
+            key = normalized.casefold()
+            if key in seen:
+                raise ValueError("liked_anime cannot contain duplicate titles")
+            seen.add(key)
+            cleaned.append(normalized)
+        return cleaned
 
 
-def collaborative_score(
-    target_anime_id: int,
-    liked_indices: list[int],   # row indices of the user's liked anime
-    user_id: int = 0,
-) -> float:
-    """
-    Hybrid CF score:
-      • Item-item similarity  – average cosine similarity between the candidate
-        and every anime the user liked, derived from the KNN-fitted embeddings.
-      • SVD (optional)        – if a trained SVD model exists and user_id > 0.
+@dataclass(frozen=True)
+class Recommendation:
+    title: str
+    score: float
 
-    Both components are normalised to [0, 1] before blending.
-    """
-    item_sim_score = 0.0
 
-    target_idx = anime_id_to_idx.get(target_anime_id)
-    if target_idx is not None and liked_indices:
-        # item_knn._fit_X is the (n_items, 384) embedding matrix used to fit the
-        # model.  We compute cosine similarity manually so we can average across
-        # all liked items without extra sklearn calls.
-        target_vec = item_knn._fit_X[target_idx]           # shape: (384,)
-        liked_vecs = item_knn._fit_X[liked_indices]        # shape: (k, 384)
+def artifact_build_command() -> str:
+    return "python src/build_artifacts.py --demo"
 
-        # Cosine similarity = dot / (||a|| * ||b||)
-        dot = liked_vecs @ target_vec                      # shape: (k,)
-        norms = np.linalg.norm(liked_vecs, axis=1) * np.linalg.norm(target_vec)
-        norms = np.where(norms == 0, 1e-9, norms)         # avoid div-by-zero
-        sims = dot / norms                                 # shape: (k,)
-        item_sim_score = float(np.mean(sims))              # already in [-1, 1]
-        item_sim_score = (item_sim_score + 1) / 2          # rescale to [0, 1]
 
-    svd_score = 0.0
-    if use_svd and user_id > 0:
+def artifact_paths(artifact_dir: Path) -> dict[str, Path]:
+    return {
+        "catalog": artifact_dir / "anime.csv",
+        "embeddings": artifact_dir / "embeddings.npy",
+        "manifest": artifact_dir / "manifest.json",
+        "qdrant": artifact_dir / "qdrant_db",
+    }
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class RecommendationService:
+    """Loads validated artifacts and serves deterministic hybrid recommendations."""
+
+    def __init__(
+        self,
+        catalog: pd.DataFrame,
+        embeddings: np.ndarray,
+        client: QdrantClient,
+        collection_name: str,
+        qdrant_mode: str,
+    ):
+        self.catalog = catalog.reset_index(drop=True)
+        self.embeddings = embeddings
+        self.client = client
+        self.collection_name = collection_name
+        self.qdrant_mode = qdrant_mode
+        self.title_to_index: dict[str, int] = {}
+        self.anime_id_to_index: dict[int, int] = {}
+        for index, row in self.catalog.iterrows():
+            # First entry wins so duplicate catalog titles resolve consistently.
+            self.title_to_index.setdefault(str(row.title).casefold(), index)
+            self.anime_id_to_index[int(row.anime_id)] = index
+
+    @classmethod
+    def from_artifacts(cls, artifact_dir: Path) -> RecommendationService:
+        paths = artifact_paths(artifact_dir)
+        qdrant_url = os.getenv("ANIME_QDRANT_URL")
+        required_paths = {name: path for name, path in paths.items() if name != "qdrant"}
+        if not qdrant_url:
+            required_paths["qdrant"] = paths["qdrant"]
+        missing = [name for name, path in required_paths.items() if not path.exists()]
+        if missing:
+            joined = ", ".join(missing)
+            raise ArtifactValidationError(
+                f"Missing required artifacts: {joined}. Run `{artifact_build_command()}` "
+                f"from the repository root (artifact directory: {artifact_dir})."
+            )
+
         try:
-            pred = svd.predict(user_id, target_anime_id).est
-            svd_score = pred / 10.0                        # normalise to [0, 1]
-        except Exception:
-            pass
+            manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+            catalog = pd.read_csv(paths["catalog"])
+            embeddings = np.load(paths["embeddings"], allow_pickle=False)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            raise ArtifactValidationError(
+                f"Could not read artifacts in {artifact_dir}: {error}. "
+                f"Rebuild them with `{artifact_build_command()}`."
+            ) from error
 
-    # Blend: if SVD is available and the user is known, share weight equally;
-    # otherwise fall back entirely to item-item similarity.
-    if use_svd and user_id > 0:
-        return 0.5 * item_sim_score + 0.5 * svd_score
-    return item_sim_score
+        required_columns = {"anime_id", "title", "genres", "score", "members"}
+        absent_columns = sorted(required_columns - set(catalog.columns))
+        errors: list[str] = []
+        if absent_columns:
+            errors.append(f"catalog columns missing: {', '.join(absent_columns)}")
+        if embeddings.ndim != 2 or len(catalog) != len(embeddings):
+            errors.append("catalog row count does not match the embedding matrix")
+        if manifest.get("catalog_sha256") != sha256(paths["catalog"]):
+            errors.append("catalog checksum does not match manifest")
+        if manifest.get("embeddings_sha256") != sha256(paths["embeddings"]):
+            errors.append("embedding checksum does not match manifest")
+        if errors:
+            raise ArtifactValidationError(
+                f"Invalid artifacts: {'; '.join(errors)}. "
+                f"Rebuild them with `{artifact_build_command()}`."
+            )
+
+        qdrant_metadata = manifest.get("qdrant", {})
+        if not isinstance(qdrant_metadata, dict):
+            qdrant_metadata = {}
+        collection_name = os.getenv(
+            "ANIME_QDRANT_COLLECTION", str(qdrant_metadata.get("collection", COLLECTION_NAME))
+        )
+        if qdrant_url:
+            client = QdrantClient(url=qdrant_url, api_key=os.getenv("QDRANT_API_KEY"))
+            qdrant_mode = "remote"
+        else:
+            # FastAPI's TestClient (and some ASGI servers) starts lifespan in a
+            # worker thread; allow Qdrant's embedded SQLite connection there.
+            client = QdrantClient(
+                path=str(paths["qdrant"]), force_disable_check_same_thread=True
+            )
+            qdrant_mode = "local"
+        try:
+            exists = client.collection_exists(collection_name)
+        except AttributeError:  # Compatibility with older qdrant-client releases.
+            try:
+                client.get_collection(collection_name)
+                exists = True
+            except Exception:  # pragma: no cover - compatibility guard
+                exists = False
+        if not exists:
+            client.close()
+            raise ArtifactValidationError(
+                f"Qdrant collection '{collection_name}' is missing. "
+                f"Rebuild it with `{artifact_build_command()}`."
+            )
+        return cls(catalog, embeddings, client, collection_name, qdrant_mode)
+
+    def close(self) -> None:
+        self.client.close()
+
+    def resolve_titles(self, titles: list[str]) -> tuple[list[int], list[str]]:
+        indexes: list[int] = []
+        unknown: list[str] = []
+        for title in titles:
+            index = self.title_to_index.get(title.casefold())
+            if index is None:
+                unknown.append(title)
+            else:
+                indexes.append(index)
+        return indexes, unknown
+
+    def _search(self, query_vector: np.ndarray) -> list[Any]:
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            query=query_vector.tolist(),
+            limit=min(100, len(self.catalog)),
+        )
+        return list(response.points)
+
+    def _fallback(self, liked_indexes: set[int]) -> list[Recommendation]:
+        candidates = self.catalog.loc[~self.catalog.index.isin(liked_indexes)].copy()
+        if candidates.empty:
+            return []
+        ratings = pd.to_numeric(candidates["score"], errors="coerce").fillna(0.0)
+        members = pd.to_numeric(candidates["members"], errors="coerce").fillna(0.0)
+        rating_scale = max(float(ratings.max() - ratings.min()), 1e-9)
+        member_scale = max(float(members.max() - members.min()), 1e-9)
+        candidates["fallback_score"] = 0.8 * (ratings - ratings.min()) / rating_scale
+        candidates["fallback_score"] += 0.2 * (members - members.min()) / member_scale
+        candidates = candidates.sort_values(
+            ["fallback_score", "title"], ascending=[False, True], kind="stable"
+        )
+        return [
+            Recommendation(str(row.title), float(row.fallback_score))
+            for row in candidates.head(10).itertuples()
+        ]
+
+    def recommend(self, titles: list[str]) -> tuple[list[Recommendation], str]:
+        liked_indexes, unknown_titles = self.resolve_titles(titles)
+        if unknown_titles:
+            raise KeyError(", ".join(unknown_titles))
+
+        liked_index_set = set(liked_indexes)
+        query_vector = np.mean(self.embeddings[liked_indexes], axis=0)
+        hits = self._search(query_vector)
+        scored: list[Recommendation] = []
+        liked_vectors = self.embeddings[liked_indexes]
+        for hit in hits:
+            payload = hit.payload or {}
+            anime_id = payload.get("anime_id")
+            if anime_id is None:
+                continue
+            candidate_index = self.anime_id_to_index.get(int(anime_id))
+            if candidate_index is None or candidate_index in liked_index_set:
+                continue
+            candidate = self.embeddings[candidate_index]
+            denominator = np.linalg.norm(liked_vectors, axis=1) * np.linalg.norm(candidate)
+            similarities = np.divide(
+                liked_vectors @ candidate,
+                denominator,
+                out=np.zeros_like(denominator, dtype=float),
+                where=denominator != 0,
+            )
+            collaborative_score = float((np.mean(similarities) + 1.0) / 2.0)
+            content_score = float(np.clip((float(hit.score) + 1.0) / 2.0, 0.0, 1.0))
+            hybrid_score = 0.7 * content_score + 0.3 * collaborative_score
+            candidate_title = str(self.catalog.iloc[candidate_index].title)
+            scored.append(Recommendation(candidate_title, hybrid_score))
+
+        if not scored:
+            fallback = self._fallback(liked_index_set)
+            return (fallback, "popularity_fallback" if fallback else "no_candidates")
+        scored.sort(key=lambda item: (-item.score, item.title.casefold()))
+        return scored[:10], "semantic_hybrid"
 
 
-# ── Endpoints ───────────────────────────────────────────────────────────────────
-@app.post("/recommend")
-async def recommend(req: RecommendRequest):
-    # Resolve liked titles → row indices in the embedding matrix
-    liked_indices: list[int] = []
-    for title in req.liked_anime:
-        idx = get_index_by_title(title)
-        if idx is not None:
-            liked_indices.append(idx)
-
-    if not liked_indices:
-        return {"recommendations": []}
-
-    # Content-based query vector: mean of liked embeddings
-    query_vec = np.mean(embeddings[liked_indices], axis=0).tolist()
-
-    # Retrieve top-100 candidates from Qdrant (content-based)
-    search_result = client.query_points(
-        collection_name="anime",
-        query=query_vec,
-        limit=100,
-    ).points
-
-    # Pre-compute the set of liked anime_ids to exclude from results
-    liked_ids: set[int] = set(anime_df.loc[liked_indices, "anime_id"].values)
-
-    # Convert liked row-indices to the indices used inside item_knn._fit_X.
-    # anime_df.index may differ from anime_id_list order, so map via anime_id.
-    liked_knn_indices: list[int] = []
-    for idx in liked_indices:
-        aid = int(anime_df.loc[idx, "anime_id"])
-        knn_idx = anime_id_to_idx.get(aid)
-        if knn_idx is not None:
-            liked_knn_indices.append(knn_idx)
-
-    # Hybrid reranking
-    scored: list[tuple[str, float]] = []
-    for hit in search_result:
-        anime_id = hit.payload["anime_id"]
-        if anime_id in liked_ids:
-            continue
-
-        content_sim = hit.score                             # cosine ∈ [0, 1]
-        cf = collaborative_score(anime_id, liked_knn_indices, req.user_id)
-        hybrid = 0.7 * content_sim + 0.3 * cf
-        scored.append((hit.payload["title"], hybrid))
-
-    scored.sort(key=lambda x: x[1], reverse=True)
-    final = [{"title": t, "score": round(s, 4)} for t, s in scored[:10]]
-    return {"recommendations": final}
+def configured_artifact_dir() -> Path:
+    configured = os.getenv("ANIME_ARTIFACT_DIR")
+    return Path(configured).expanduser().resolve() if configured else DEFAULT_ARTIFACT_DIR
 
 
-@app.get("/")
-def root():
-    return {"status": "ok", "anime_count": len(anime_df)}
+def create_app(artifact_dir: Path | None = None, *, validate: bool = True) -> FastAPI:
+    selected_artifact_dir = artifact_dir or configured_artifact_dir()
+    service = RecommendationService.from_artifacts(selected_artifact_dir) if validate else None
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if service is None:
+            raise ArtifactValidationError(
+                "Application was created without artifact validation. Start the API with "
+                "`python -m uvicorn app.main:create_app --factory`."
+            )
+        application.state.service = service
+        try:
+            yield
+        finally:
+            service.close()
+
+    application = FastAPI(title="Anime Recommender API", version="1.0.0", lifespan=lifespan)
+
+    @application.post("/recommend")
+    def recommend(payload: RecommendRequest, request: Request) -> dict[str, Any]:
+        service: RecommendationService = request.app.state.service
+        try:
+            recommendations, strategy = service.recommend(payload.liked_anime)
+        except KeyError as error:
+            unknown_titles = [title for title in str(error).strip("'").split(", ") if title]
+            raise HTTPException(
+                status_code=404,
+                detail={"message": "Unknown anime title(s)", "titles": unknown_titles},
+            ) from error
+        return {
+            "recommendations": [
+                {"title": item.title, "score": round(item.score, 4)} for item in recommendations
+            ],
+            "strategy": strategy,
+        }
+
+    @application.get("/")
+    def root(request: Request) -> dict[str, Any]:
+        service: RecommendationService = request.app.state.service
+        return {"status": "ok", "anime_count": len(service.catalog)}
+
+    @application.get("/health")
+    def health(request: Request) -> dict[str, Any]:
+        service: RecommendationService = request.app.state.service
+        return {
+            "status": "ok",
+            "anime_count": len(service.catalog),
+            "embedding_dimensions": int(service.embeddings.shape[1]),
+            "qdrant_mode": service.qdrant_mode,
+        }
+
+    return application
+
+
+# Keep a conventional ASGI export for tooling, but use create_app as a Uvicorn
+# factory so artifact validation happens before its asynchronous lifespan starts.
+app = create_app(validate=False)
