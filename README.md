@@ -5,6 +5,10 @@ Qdrant, dan UI Streamlit. Repositori ini dapat dijalankan dari fresh clone:
 catalog demo yang kecil terlacak di Git, sementara indeks dan embedding dibuat
 lokal melalui satu perintah.
 
+## Tampilan aplikasi
+
+![Halaman utama Anime Recommender](docs/screenshots/anime-recommender.png)
+
 ## Tujuan dan arsitektur
 
 Pengguna mengirim satu sampai tiga judul yang disukai. API memvalidasi dan
@@ -31,13 +35,14 @@ dan sengaja tidak dilacak.
 bukan dataset pelatihan atau ekspor lengkap. Deskripsi fixture pendek dibuat
 khusus untuk demo; judul anime tetap milik pemegang hak dan merek terkait.
 
-Audit repository menemukan pipeline lama yang mengambil metadata dari Jikan,
-API tidak resmi untuk halaman publik MyAnimeList. Pipeline tersebut telah
-dihapus karena API publik Jikan dihentikan pada Oktober 2026. Kode Jikan
-berlisensi MIT, tetapi itu **bukan berarti data MyAnimeList berlisensi MIT**.
-Dataset penuh yang Anda sediakan sendiri harus memiliki lisensi yang sesuai,
-mematuhi syarat sumber, dan mencantumkan atribusi. Lihat [Jikan](https://jikan.moe/)
-dan [pemberitahuan penghentian API publik](https://github.com/jikan-me/jikan-rest/issues/613).
+Katalog penuh diambil melalui [Tenrai API](https://api.tenrai.org/documentation),
+API publik tidak resmi dengan skema kompatibel Jikan v4. Fetcher memakai endpoint
+`/v1/anime`, mode strict SFW secara default, retry `429`/`5xx`, dan jeda di bawah
+batas publik 4 request/detik. `TENRAI_SERVER_KEY` bersifat opsional untuk limit
+lebih tinggi dan hanya dibaca dari environment; nilainya tidak disimpan atau
+di-commit. Tenrai menyatakan API-nya beta dan data katalog pihak ketiga tetap
+berada pada pemiliknya, jadi penggunaan dataset penuh harus mematuhi [Terms of
+Service Tenrai](https://tenrai.org/terms) serta hak/lisensi sumber data.
 
 Untuk katalog Anda sendiri, sediakan CSV berlisensi yang Anda berhak gunakan
 dengan kolom `anime_id,title,synopsis,genres,score,members`; jangan commit CSV
@@ -55,6 +60,18 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python src/build_artifacts.py --demo
 ```
+
+Untuk membangun katalog lebih besar dari Tenrai, jalankan fetcher lalu builder:
+
+```powershell
+$env:TENRAI_SERVER_KEY = "opsional-jangan-commit"
+python src/fetch_tenrai.py --pages 10 --output data/tenrai_anime.csv
+python src/build_artifacts.py --source data/tenrai_anime.csv
+```
+
+Tanpa `TENRAI_SERVER_KEY`, fetcher tetap berjalan dengan limit publik. Gunakan
+`--no-strict-sfw` hanya bila katalog dan kebijakan produk memang mengizinkannya.
+`TENRAI_API_BASE_URL` dapat mengganti base URL untuk test atau proxy yang sah.
 
 Output berada di `artifacts/`:
 
@@ -84,7 +101,7 @@ python -m uvicorn app.main:create_app --factory
 
 Builder menolak menimpa koleksi remote kecuali `--replace` disebutkan. Untuk
 Qdrant yang membutuhkan autentikasi, masukkan `QDRANT_API_KEY` melalui secret
-deployment atau environment lokal—jangan commit nilainya. Koleksi dapat
+deployment atau environment lokal; jangan commit nilainya. Koleksi dapat
 diganti dengan `ANIME_QDRANT_COLLECTION`.
 
 ## Menjalankan API dan frontend

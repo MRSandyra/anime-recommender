@@ -19,6 +19,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = ROOT_DIR / "data" / "demo_anime.csv"
 DEFAULT_OUTPUT = ROOT_DIR / "artifacts"
 COLLECTION_NAME = "anime"
+MAX_FEATURES = 512
+UPSERT_BATCH_SIZE = 2048
 REQUIRED_COLUMNS = {"anime_id", "title", "synopsis", "genres", "score", "members"}
 
 
@@ -39,6 +41,7 @@ def content_embeddings(rows: pd.DataFrame) -> np.ndarray:
     vectorizer = TfidfVectorizer(
         dtype=np.float32,
         lowercase=False,
+        max_features=MAX_FEATURES,
         ngram_range=(1, 2),
         norm="l2",
         strip_accents="unicode",
@@ -99,25 +102,29 @@ def build_artifacts(
             collection_name=collection_name,
             vectors_config=VectorParams(size=embeddings.shape[1], distance=Distance.COSINE),
         )
-        points = [
-            PointStruct(
-                id=index,
-                vector=embeddings[index].tolist(),
-                payload={
-                    "anime_id": int(row.anime_id),
-                    "title": str(row.title),
-                    "genres": str(row.genres),
-                },
-            )
-            for index, row in enumerate(catalog.itertuples(index=False))
-        ]
-        client.upsert(collection_name=collection_name, points=points, wait=True)
+        for start in range(0, len(catalog), UPSERT_BATCH_SIZE):
+            batch = catalog.iloc[start : start + UPSERT_BATCH_SIZE]
+            points = [
+                PointStruct(
+                    id=index,
+                    vector=embeddings[index].tolist(),
+                    payload={
+                        "anime_id": int(row.anime_id),
+                        "title": str(row.title),
+                        "genres": str(row.genres),
+                        "image_url": str(getattr(row, "image_url", "") or ""),
+                    },
+                )
+                for index, row in zip(batch.index, batch.itertuples(index=False), strict=True)
+            ]
+            client.upsert(collection_name=collection_name, points=points, wait=True)
     finally:
         client.close()
 
     manifest = {
         "artifact_version": 1,
         "encoder": "tfidf-word-bigram-v1",
+        "max_features": MAX_FEATURES,
         "vector_size": int(embeddings.shape[1]),
         "row_count": len(catalog),
         "source": str(source.resolve()),

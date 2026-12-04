@@ -51,6 +51,8 @@ class RecommendRequest(BaseModel):
 class Recommendation:
     title: str
     score: float
+    image_url: str
+    reasons: list[str]
 
 
 def artifact_build_command() -> str:
@@ -193,6 +195,40 @@ class RecommendationService:
         )
         return list(response.points)
 
+    @staticmethod
+    def _tags(row: pd.Series) -> dict[str, str]:
+        """Return catalog tags keyed case-insensitively while retaining their labels."""
+        tags: dict[str, str] = {}
+        for raw_tag in str(row.get("genres", "")).split(","):
+            tag = raw_tag.strip()
+            if tag:
+                tags[tag.casefold()] = tag
+        return tags
+
+    @staticmethod
+    def _join_tags(tags: list[str]) -> str:
+        if len(tags) == 1:
+            return tags[0]
+        if len(tags) == 2:
+            return f"{tags[0]} dan {tags[1]}"
+        return f"{', '.join(tags[:-1])}, dan {tags[-1]}"
+
+    def _semantic_reasons(self, candidate_index: int, liked_indexes: list[int]) -> list[str]:
+        candidate_tags = self._tags(self.catalog.iloc[candidate_index])
+        liked_tags: dict[str, str] = {}
+        for liked_index in liked_indexes:
+            liked_tags.update(self._tags(self.catalog.iloc[liked_index]))
+        shared_tags = [
+            candidate_tags[key] for key in candidate_tags if key in liked_tags
+        ][:3]
+
+        if shared_tags:
+            return [
+                "Memiliki tag mirip dengan pilihan Anda: "
+                f"{self._join_tags(shared_tags)}."
+            ]
+        return ["Cerita dan metadata anime ini mirip dengan pilihan Anda."]
+
     def _fallback(self, liked_indexes: set[int]) -> list[Recommendation]:
         candidates = self.catalog.loc[~self.catalog.index.isin(liked_indexes)].copy()
         if candidates.empty:
@@ -207,7 +243,12 @@ class RecommendationService:
             ["fallback_score", "title"], ascending=[False, True], kind="stable"
         )
         return [
-            Recommendation(str(row.title), float(row.fallback_score))
+            Recommendation(
+                str(row.title),
+                float(row.fallback_score),
+                str(getattr(row, "image_url", "") or ""),
+                ["Kandidat serupa terbatas, jadi dipilih dari rating dan popularitas katalog."],
+            )
             for row in candidates.head(10).itertuples()
         ]
 
@@ -240,8 +281,15 @@ class RecommendationService:
             collaborative_score = float((np.mean(similarities) + 1.0) / 2.0)
             content_score = float(np.clip((float(hit.score) + 1.0) / 2.0, 0.0, 1.0))
             hybrid_score = 0.7 * content_score + 0.3 * collaborative_score
-            candidate_title = str(self.catalog.iloc[candidate_index].title)
-            scored.append(Recommendation(candidate_title, hybrid_score))
+            candidate_row = self.catalog.iloc[candidate_index]
+            scored.append(
+                Recommendation(
+                    str(candidate_row.title),
+                    hybrid_score,
+                    str(candidate_row.get("image_url", "") or ""),
+                    self._semantic_reasons(candidate_index, liked_indexes),
+                )
+            )
 
         if not scored:
             fallback = self._fallback(liked_index_set)
@@ -287,7 +335,13 @@ def create_app(artifact_dir: Path | None = None, *, validate: bool = True) -> Fa
             ) from error
         return {
             "recommendations": [
-                {"title": item.title, "score": round(item.score, 4)} for item in recommendations
+                {
+                    "title": item.title,
+                    "score": round(item.score, 4),
+                    "image_url": item.image_url,
+                    "reasons": item.reasons,
+                }
+                for item in recommendations
             ],
             "strategy": strategy,
         }
