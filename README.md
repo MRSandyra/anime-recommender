@@ -33,6 +33,8 @@ can be made understandable and dependable:
   states are covered.
 - Reproducible delivery: a fresh clone can build and run a small demo without
   pre-generated files from a developer machine.
+- Offline recommendation evaluation with ranking metrics and catalog quality
+  checks, using genre overlap as a documented relevance proxy.
 - Responsible data handling: generated indexes, large catalog exports, local
   settings, and credentials stay out of version control.
 

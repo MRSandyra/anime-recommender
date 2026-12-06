@@ -94,6 +94,22 @@ python -m uvicorn app.main:create_app --factory
 Pass `QDRANT_API_KEY` through an environment variable when required. The
 builder requires `--replace` before replacing a remote collection.
 
+## Evaluate recommendation quality
+
+Run an offline leave-one-out evaluation against the catalog. Each anime is a
+query in turn, and shared genres serve as a relevance proxy:
+
+```powershell
+python -m src.evaluate_recommendations --source data/demo_anime.csv --k 5
+python -m src.evaluate_recommendations --source data/tenrai_anime.csv --k 10 --output evaluation.json
+```
+
+The JSON report includes Precision@K, Recall@K, NDCG@K, catalog coverage, and
+intra-list diversity. Its detection section lists queries whose top K have no
+shared genre, duplicate titles, missing synopsis or genre metadata, and
+zero-vector titles. Genre overlap is only a proxy; without user ratings or
+watch history, these metrics do not measure observed satisfaction.
+
 ## Verification
 
 ```powershell
